@@ -2813,6 +2813,30 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("rapid page returns keep the in-flight replay until its marker", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ cached: BASE_PROJECTION, completionMarker: true });
+      yield* awaitSubscriptionCount(harness, 1);
+      yield* Queue.offer(harness.inputs, titleUpdated("Caught up", CACHED_SNAPSHOT_SEQUENCE + 1));
+      yield* TestClock.adjust("50 millis");
+      yield* Queue.offerAll(harness.wakeups, ["application-active", "application-active"]);
+      yield* TestClock.adjust("50 millis");
+      expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(1);
+      expect((yield* Ref.get(harness.latest)).status).toBe("synchronizing");
+      yield* Queue.offer(harness.inputs, synchronized());
+      const live = yield* awaitThreadState(harness.observed, (state) => state.status === "live");
+      expect(Option.getOrThrow(live.data).thread.title).toBe("Caught up");
+
+      yield* Queue.offer(harness.wakeups, "application-active");
+      yield* awaitSubscriptionCount(harness, 2);
+      yield* harness.replaceSession;
+      yield* awaitSubscriptionCount(harness, 3);
+      yield* TestClock.adjust("16 seconds");
+      yield* Queue.offer(harness.wakeups, "application-active");
+      yield* awaitSubscriptionCount(harness, 4);
+    }),
+  );
+
   it.effect("announces request resolution only from a synchronized projection", () =>
     Effect.gen(function* () {
       const announced = yield* Queue.unbounded<ThreadRequestsResolved>();

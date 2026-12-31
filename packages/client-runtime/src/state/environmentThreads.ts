@@ -1763,10 +1763,26 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     Effect.forkScoped,
   );
 
+  // Returning again before the marker would discard the buffered replay and start it over.
+  // After one foreground probe window a later return can still recover a stalled subscription.
+  let attemptedSession: RpcSession | undefined;
+  let retryForegroundAfter = 0;
   const foregroundResubscriptions = Option.match(wakeups, {
     onNone: () => Stream.never,
     onSome: (service) =>
-      service.changes.pipe(Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup)),
+      service.changes.pipe(
+        Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup),
+        Stream.filterEffect(() =>
+          Effect.gen(function* () {
+            if (!(yield* Ref.get(awaitingCompletion))) return true;
+            const session = yield* SubscriptionRef.get(supervisor.session);
+            return (
+              Option.getOrUndefined(session) !== attemptedSession ||
+              (yield* Clock.currentTimeMillis) >= retryForegroundAfter
+            );
+          }),
+        ),
+      ),
   });
 
   // Only the first subscription after a warm live resume keeps the retained
@@ -1799,7 +1815,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const pendingDeltaResyncDelay = yield* Ref.make<Duration.Duration | undefined>(undefined);
   // Retries run several times a second, so a thread that never loaded keeps its error through
   // them instead of flickering back to loading. A new connection starts over.
-  let attemptedSession: RpcSession | undefined;
   const markSynchronizing = Effect.fnUntraced(function* (session?: RpcSession) {
     const retrying = session !== undefined && session === attemptedSession;
     attemptedSession = session;
@@ -1861,6 +1876,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         const recheckDeletion = current.status === "deleted" && httpMisses === 0;
 
         const config = yield* Effect.option(session.initialConfig);
+        retryForegroundAfter = (yield* Clock.currentTimeMillis) + 15_000;
         yield* Ref.set(awaitingCompletion, true);
         yield* markSynchronizing(session);
         yield* Ref.set(resumingLive, false);

@@ -29,6 +29,7 @@ import type {
 import {
   missingWorkspaceMessage,
   ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2Command,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadLaunchInput,
 } from "@t3tools/contracts/orchestrationV2";
@@ -719,6 +720,69 @@ it("a message sends in browsers without Promise.withResolvers, such as Safari be
   await expect.element(editor).not.toHaveTextContent("Hi?");
 });
 
+it("a slow receipt permits one queued follow-up before the thread echo arrives", async () => {
+  const thread = threadWithHistory("slow-receipt", 1);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const first = Promise.withResolvers<void>();
+  const sequence = environmentThreadDetails.sequenceAtom(scopeThreadRef(ENVIRONMENT_ID, thread.id));
+  const initialSequence = appAtomRegistry.get(sequence);
+  const sent: OrchestrationV2Command[] = [];
+  using _dispatch = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    (command: OrchestrationV2Command) => {
+      if (command.type === "message.dispatch") {
+        sent.push(command);
+        if (sent.length === 1)
+          return Effect.promise(() => first.promise).pipe(
+            Effect.as({ sequence: initialSequence + 1 }),
+          );
+      }
+      return Effect.succeed({ sequence: initialSequence + sent.length });
+    },
+  );
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("First{Enter}");
+  await vi.waitFor(() => expect(sent).toHaveLength(1));
+  await userEvent.keyboard("Second{Enter}");
+  await expect.element(editor).toHaveTextContent("Second");
+  expect(sent).toHaveLength(1);
+  first.resolve();
+  await expect.element(page.getByRole("button", { name: "Submit message" })).toBeEnabled();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(sent).toMatchObject([
+      { text: "First" },
+      { text: "Second", dispatchMode: { type: "queue_after_active" } },
+    ]),
+  );
+  // Replaying through the receipt is sufficient even when the message rows aren't retained.
+  const replay = async (step: number) => {
+    pushThreadEvent({
+      id: EventId.make(`replay-${step}`),
+      type: "run.updated",
+      occurredAt: thread.runs[0]!.requestedAt,
+      threadId: thread.id,
+      payload: thread.runs[0]!,
+    });
+    await vi.waitFor(() => expect(appAtomRegistry.get(sequence)).toBe(initialSequence + step));
+  };
+  await replay(1);
+  await userEvent.keyboard("Third{Enter}");
+  await vi.waitFor(() =>
+    expect(sent[2]).toMatchObject({ text: "Third", dispatchMode: { type: "queue_after_active" } }),
+  );
+  await replay(2);
+  await replay(3);
+  await userEvent.keyboard("Fourth{Enter}");
+  await vi.waitFor(() =>
+    expect(sent[3]).toMatchObject({ text: "Fourth", dispatchMode: { type: "start_immediately" } }),
+  );
+  expect(sent).toHaveLength(4);
+});
+
 it("a rejected send leaves the timeline when a new draft was typed meanwhile", async () => {
   const thread = threadWithHistory("rejected-send", 1);
   using _environment = installFakeEnvironment([thread], {
@@ -742,6 +806,15 @@ it("a rejected send leaves the timeline when a new draft was typed meanwhile", a
   await expect.element(page.getByText("Attachment 'sample.png' cannot be sent.")).toBeVisible();
   await expect.element(page.getByText("Failed prompt")).not.toBeInTheDocument();
   expect(editor.element().textContent).toContain("Next draft");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(
+      dispatchedCommands().filter((command) => command.type === "message.dispatch"),
+    ).toMatchObject([
+      { text: "Failed prompt" },
+      { text: "Next draft", dispatchMode: { type: "start_immediately" } },
+    ]),
+  );
 });
 
 it("a send leaves a queued message alone that was opened for an edit before it ended", async () => {
